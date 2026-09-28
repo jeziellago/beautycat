@@ -4,6 +4,7 @@
   const LEVEL_RANK = Object.fromEntries(LEVELS.map((l, i) => [l, i]));
   const ROW_H = 22;
   const OVERSCAN = 12;
+  const MAX_RECORDS = 10_000;
 
   // ---------- State ----------
   const state = {
@@ -14,11 +15,15 @@
     visibleIdx: [],       // indices into `records` matching the current filter
     paused: false,
     pendingBatch: [],     // records arrived while paused
+    droppedRecords: 0,
+    notice: "",
+    noticeTimer: null,
     autoscroll: true,
     filter: {
       level: "",
       tag: "",
       package: "",
+      pid: null,
       search: "",
       regex: false,
     },
@@ -35,6 +40,7 @@
     level: $("levelFilter"),
     tag: $("tagFilter"),
     pkg: $("packageFilter"),
+    pid: $("pidFilter"),
     search: $("searchInput"),
     regex: $("regexToggle"),
     pause: $("pauseBtn"),
@@ -48,10 +54,14 @@
     sizer: $("logSizer"),
     viewport: $("logViewport"),
     empty: $("emptyState"),
+    emptyTitle: $("emptyTitle"),
+    emptySub: $("emptySub"),
     statTotal: $("statTotal"),
     statVisible: $("statVisible"),
     statAutoscroll: $("statAutoscroll"),
     statPaused: $("statPaused"),
+    statNotice: $("statNotice"),
+    connLabel: $("connLabel"),
     modal: $("logModal"),
     modalLevel: $("modalLevel"),
     modalTime: $("modalTime"),
@@ -102,6 +112,7 @@
       const pkg = (record.package || "").toLowerCase();
       if (!pkg.includes(f.package.toLowerCase())) return false;
     }
+    if (f.pid !== null && record.pid !== f.pid) return false;
     if (f.search) {
       const re = compileSearch(f.search, f.regex);
       if (re && !re.test(record.message)) return false;
@@ -122,6 +133,51 @@
     for (let i = startIndex; i < state.records.length; i++) {
       if (matches(state.records[i])) state.visibleIdx.push(i);
     }
+  }
+
+  function appendRecords(records) {
+    if (!records.length) return;
+    const start = state.records.length;
+    state.records.push(...records);
+    const excess = Math.max(0, state.records.length - MAX_RECORDS);
+    if (excess) {
+      state.records.splice(0, excess);
+      state.droppedRecords += excess;
+      rebuildVisible();
+    } else {
+      appendVisible(start);
+    }
+    updateSizer();
+    render();
+    updateStats();
+    if (state.autoscroll) scrollToBottom();
+  }
+
+  function appendPaused(records) {
+    state.pendingBatch.push(...records);
+    const excess = Math.max(0, state.pendingBatch.length - MAX_RECORDS);
+    if (excess) {
+      state.pendingBatch.splice(0, excess);
+      state.droppedRecords += excess;
+    }
+    updateStats();
+  }
+
+  function setNotice(message, duration = 0) {
+    clearTimeout(state.noticeTimer);
+    state.notice = message;
+    if (duration) {
+      state.noticeTimer = setTimeout(() => {
+        state.notice = "";
+        updateStats();
+      }, duration);
+    }
+    updateStats();
+  }
+
+  function setEmptyState(title, subtitle) {
+    els.emptyTitle.textContent = title;
+    els.emptySub.textContent = subtitle;
   }
 
   // ---------- Rendering (virtual scroll) ----------
@@ -172,7 +228,10 @@
 
     if (total === 0) {
       els.viewport.innerHTML = "";
-      els.empty.classList.toggle("hidden", state.records.length > 0);
+      els.empty.classList.remove("hidden");
+      if (state.records.length > 0) {
+        setEmptyState("No matching logs", "Adjust or clear the active filters.");
+      }
       els.statVisible.textContent = "0 visible";
       return;
     }
@@ -267,15 +326,30 @@
 
   // ---------- Status ----------
   function updateStats() {
-    els.statTotal.textContent = `${state.records.length} records`;
+    els.statTotal.textContent = `${state.records.length + state.pendingBatch.length} records`;
     els.statVisible.textContent = `${state.visibleIdx.length} visible`;
     els.statPaused.textContent = state.paused ? "paused" : "live";
     els.statPaused.style.color = state.paused ? "#f5c451" : "";
+    const notices = [];
+    if (state.droppedRecords) notices.push(`${state.droppedRecords} older records discarded`);
+    if (state.notice) notices.push(state.notice);
+    els.statNotice.textContent = notices.join(" · ");
+    els.statNotice.classList.toggle("hidden", notices.length === 0);
   }
 
-  function setConnStatus(s) {
-    els.connStatus.className = `conn-dot ${s}`;
-    els.connStatus.title = s;
+  function setConnStatus(status, message = "") {
+    const dotStatus = status === "streaming" ? "online" : status;
+    const labels = {
+      online: "Live",
+      streaming: "Live",
+      connecting: "Connecting",
+      reconnecting: "Reconnecting",
+      offline: "Disconnected",
+      error: "Stream error",
+    };
+    els.connStatus.className = `conn-dot ${dotStatus}`;
+    els.connLabel.textContent = labels[status] || status;
+    els.connStatus.title = message || labels[status] || status;
   }
 
   // ---------- Filter inputs ----------
@@ -294,12 +368,15 @@
   const onFilterText = debounce(() => {
     state.filter.tag = els.tag.value.trim();
     state.filter.package = els.pkg.value.trim();
+    const pid = Number(els.pid.value);
+    state.filter.pid = els.pid.value && Number.isSafeInteger(pid) && pid > 0 ? pid : null;
     state.filter.search = els.search.value;
     state.filter.regex = els.regex.checked;
     applyFilterChange();
   }, 80);
   els.tag.addEventListener("input", onFilterText);
   els.pkg.addEventListener("input", onFilterText);
+  els.pid.addEventListener("input", onFilterText);
   els.search.addEventListener("input", onFilterText);
   els.regex.addEventListener("change", onFilterText);
 
@@ -309,13 +386,9 @@
     els.pause.textContent = p ? "▶ Resume" : "⏸ Pause";
     els.pause.classList.toggle("active", p);
     if (!p && state.pendingBatch.length) {
-      const start = state.records.length;
-      state.records.push(...state.pendingBatch);
+      const pending = state.pendingBatch;
       state.pendingBatch = [];
-      appendVisible(start);
-      updateSizer();
-      render();
-      if (state.autoscroll) scrollToBottom();
+      appendRecords(pending);
     }
     updateStats();
   }
@@ -325,16 +398,12 @@
   els.clear.addEventListener("click", async () => {
     if (!state.serial) return;
     try {
-      await fetch(`/api/devices/${encodeURIComponent(state.serial)}/clear`, { method: "POST" });
-    } catch {
-      /* server may already be in trouble — clear UI anyway */
+      const response = await fetch(`/api/devices/${encodeURIComponent(state.serial)}/clear`, { method: "POST" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setNotice("Logs cleared", 1800);
+    } catch (error) {
+      setNotice(`Unable to clear logs: ${error.message}`, 5000);
     }
-    state.records = [];
-    state.visibleIdx = [];
-    closeModal();
-    updateSizer();
-    render();
-    updateStats();
   });
 
   els.exportTxt.addEventListener("click", () => doExport("txt"));
@@ -342,14 +411,16 @@
 
   function doExport(fmt) {
     if (!state.serial) return;
-    const q = new URLSearchParams({
+    const params = {
       fmt,
       level: state.filter.level,
       tag: state.filter.tag,
       package: state.filter.package,
       search: state.filter.search,
       regex: state.filter.regex ? "true" : "false",
-    });
+    };
+    if (state.filter.pid !== null) params.pid = String(state.filter.pid);
+    const q = new URLSearchParams(params);
     window.location.href = `/api/devices/${encodeURIComponent(state.serial)}/export?${q.toString()}`;
   }
 
@@ -368,16 +439,17 @@
     } else if (e.code === "Space" && !inField) {
       e.preventDefault();
       setPaused(!state.paused);
-    } else if (e.ctrlKey && e.key.toLowerCase() === "l") {
+    } else if (e.ctrlKey && e.key.toLowerCase() === "l" && !inField) {
       e.preventDefault();
       els.clear.click();
     } else if (e.key === "Escape") {
       els.tag.value = "";
       els.pkg.value = "";
+      els.pid.value = "";
       els.search.value = "";
       els.regex.checked = false;
       els.level.value = "";
-      state.filter = { level: "", tag: "", package: "", search: "", regex: false };
+      state.filter = { level: "", tag: "", package: "", pid: null, search: "", regex: false };
       applyFilterChange();
       if (inField) document.activeElement.blur();
     }
@@ -387,73 +459,117 @@
   async function loadDevices() {
     try {
       const r = await fetch("/api/devices");
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
       state.devices = data.devices || [];
       const prev = state.serial;
       els.device.innerHTML = "";
-      if (state.devices.length === 0) {
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "No devices";
-        els.device.appendChild(opt);
-        state.serial = null;
-        return;
-      }
       for (const d of state.devices) {
         const opt = document.createElement("option");
         opt.value = d.serial;
         const label = d.model ? `${d.model} (${d.serial}) — ${d.state}` : `${d.serial} — ${d.state}`;
         opt.textContent = label;
+        opt.disabled = d.state !== "device";
         els.device.appendChild(opt);
       }
-      const target = state.devices.find((d) => d.serial === prev) ? prev : state.devices[0].serial;
+      const ready = state.devices.filter((d) => d.state === "device");
+      if (!ready.length) {
+        resetForNoDevice(
+          state.devices.length ? "No ready device" : "No devices detected",
+          state.devices.length
+            ? "Authorize or reconnect a device, then refresh."
+            : "Connect a device or start an emulator to begin streaming."
+        );
+        return;
+      }
+      const target = ready.find((d) => d.serial === prev)?.serial || ready[0].serial;
       els.device.value = target;
       if (target !== state.serial) await connectSerial(target);
     } catch (e) {
       console.error("loadDevices failed", e);
+      setConnStatus("error", "Unable to load devices");
+      setNotice(`Unable to load devices: ${e.message}`, 5000);
     }
   }
+
+  function resetForNoDevice(title, subtitle) {
+    closeWs();
+    state.serial = null;
+    state.records = [];
+    state.visibleIdx = [];
+    state.pendingBatch = [];
+    state.droppedRecords = 0;
+    state.notice = "";
+    state.paused = false;
+    els.pause.textContent = "⏸ Pause";
+    els.pause.classList.remove("active");
+    closeModal();
+    setConnStatus("offline");
+    setEmptyState(title, subtitle);
+    updateSizer();
+    render();
+    updateStats();
+  }
+
   els.refreshDevices.addEventListener("click", loadDevices);
   els.device.addEventListener("change", () => connectSerial(els.device.value));
 
   // ---------- WebSocket ----------
   function closeWs() {
     if (state.ws) {
-      try { state.ws.close(); } catch {}
+      try { state.ws.close(); } catch { }
       state.ws = null;
     }
   }
 
   async function connectSerial(serial) {
     if (!serial) return;
+    if (!state.devices.some((d) => d.serial === serial && d.state === "device")) return;
     closeWs();
     state.serial = serial;
     state.records = [];
     state.visibleIdx = [];
     state.pendingBatch = [];
+    state.droppedRecords = 0;
+    state.notice = "";
     closeModal();
+    setEmptyState("No logs yet", "Waiting for logcat records from this device.");
     updateSizer();
     render();
     updateStats();
-    setConnStatus("offline");
+    setConnStatus("connecting");
 
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${location.host}/ws/${encodeURIComponent(serial)}`;
-    openWs(url);
+    openWs(url, serial);
   }
 
-  function openWs(url) {
+  function openWs(url, serial) {
     const ws = new WebSocket(url);
     state.ws = ws;
     ws.addEventListener("open", () => {
-      setConnStatus("online");
+      if (state.ws !== ws) return;
+      setConnStatus("connecting", "Connected to viewer; waiting for ADB stream");
       state.wsBackoff = 1000;
     });
     ws.addEventListener("message", (ev) => {
+      if (state.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
-      if (msg.type === "snapshot") {
-        state.records = msg.records || [];
+      if (msg.type === "status") {
+        setConnStatus(msg.status, msg.message || "");
+      } else if (msg.type === "snapshot") {
+        const incoming = msg.records || [];
+        const excess = Math.max(0, incoming.length - MAX_RECORDS);
+        state.records = incoming.slice(excess);
+        state.pendingBatch = [];
+        state.droppedRecords += excess;
+        if (msg.resync) {
+          setNotice("Stream fell behind; some logs may be missing from this view.");
+        }
+        if (!state.records.length) {
+          setEmptyState("No logs yet", "Waiting for logcat records from this device.");
+        }
         rebuildVisible();
         updateSizer();
         render();
@@ -462,35 +578,42 @@
       } else if (msg.type === "append") {
         const records = msg.records || [];
         if (state.paused) {
-          state.pendingBatch.push(...records);
-          updateStats();
+          appendPaused(records);
           return;
         }
-        const start = state.records.length;
-        state.records.push(...records);
-        appendVisible(start);
+        appendRecords(records);
+      } else if (msg.type === "reset") {
+        state.records = [];
+        state.visibleIdx = [];
+        state.pendingBatch = [];
+        state.droppedRecords = 0;
+        state.notice = "";
+        closeModal();
+        setEmptyState("No logs yet", "Waiting for logcat records from this device.");
         updateSizer();
         render();
         updateStats();
-        if (state.autoscroll) scrollToBottom();
       } else if (msg.type === "error") {
         console.error("server error", msg.message);
-        setConnStatus("error");
+        setConnStatus("error", msg.message);
+        setNotice(msg.message || "The server could not start this log stream.");
       }
     });
     ws.addEventListener("close", () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
       setConnStatus("offline");
       // Reconnect with backoff if the user is still on the same device
       const delay = Math.min(state.wsBackoff, 8000);
       state.wsBackoff = Math.min(state.wsBackoff * 2, 8000);
       setTimeout(() => {
-        if (state.serial && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
-          openWs(url);
+        if (state.serial === serial && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+          openWs(url, serial);
         }
       }, delay);
     });
     ws.addEventListener("error", () => {
-      setConnStatus("error");
+      if (state.ws === ws) setConnStatus("error", "WebSocket connection failed");
     });
   }
 
@@ -526,12 +649,14 @@
     els.level.value = p.level || "";
     els.tag.value = p.tag || "";
     els.pkg.value = p.package || "";
+    els.pid.value = p.pid || "";
     els.search.value = p.search || "";
     els.regex.checked = !!p.regex;
     state.filter = {
       level: els.level.value,
       tag: els.tag.value,
       package: els.pkg.value,
+      pid: p.pid || null,
       search: els.search.value,
       regex: els.regex.checked,
     };

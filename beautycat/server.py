@@ -127,7 +127,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         session = None
         listener = None
-        queue: asyncio.Queue[list[LogRecord]] = asyncio.Queue(maxsize=64)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
 
         try:
             try:
@@ -136,26 +136,39 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 await ws.send_json({"type": "error", "message": str(e)})
                 return
 
-            async def _listener(records: list[LogRecord]) -> None:
+            async def _listener(event: dict[str, Any]) -> None:
+                if event["type"] == "reset":
+                    while not queue.empty():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    queue.put_nowait(event)
+                    return
                 try:
-                    queue.put_nowait(records)
+                    queue.put_nowait(event)
                 except asyncio.QueueFull:
-                    try:
-                        queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                    try:
-                        queue.put_nowait(records)
-                    except asyncio.QueueFull:
-                        pass
+                    while not queue.empty():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    queue.put_nowait({"type": "resync"})
 
             listener = _listener
-            session.add_listener(listener)
+            snapshot = session.add_listener_with_snapshot(listener)
+            await ws.send_json(
+                {
+                    "type": "status",
+                    "status": session.status,
+                    "message": session.status_message,
+                }
+            )
 
             await ws.send_json(
                 {
                     "type": "snapshot",
-                    "records": [r.to_dict() for r in session.snapshot()],
+                    "records": [r.to_dict() for r in snapshot],
                 }
             )
 
@@ -166,13 +179,19 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
             async def sender() -> None:
                 while True:
-                    batch = await queue.get()
-                    await ws.send_json(
-                        {
-                            "type": "append",
-                            "records": [r.to_dict() for r in batch],
+                    event = await queue.get()
+                    if event["type"] == "resync":
+                        while not queue.empty():
+                            try:
+                                queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        event = {
+                            "type": "snapshot",
+                            "records": [r.to_dict() for r in session.snapshot()],
+                            "resync": True,
                         }
-                    )
+                    await ws.send_json(event)
 
             tasks = {asyncio.create_task(reader()), asyncio.create_task(sender())}
             try:

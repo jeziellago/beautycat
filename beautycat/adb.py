@@ -111,22 +111,35 @@ class Adb:
             stderr=asyncio.subprocess.PIPE,
         )
         assert proc.stdout is not None
+        stderr_task = (
+            asyncio.create_task(proc.stderr.read()) if proc.stderr is not None else None
+        )
         try:
             while True:
                 line = await proc.stdout.readline()
                 if not line:
                     break
                 yield line.decode("utf-8", "replace")
+            await proc.wait()
+            stderr = await stderr_task if stderr_task is not None else b""
+            if proc.returncode != 0:
+                detail = stderr.decode("utf-8", "replace").strip()
+                raise AdbError(detail or f"adb logcat exited with status {proc.returncode}")
         finally:
             if proc.returncode is None:
                 try:
                     proc.terminate()
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except (ProcessLookupError, asyncio.TimeoutError):
+                except asyncio.TimeoutError:
                     try:
                         proc.kill()
                     except ProcessLookupError:
                         pass
+                    await proc.wait()
+                except ProcessLookupError:
+                    await proc.wait()
+            if stderr_task is not None and not stderr_task.done():
+                await stderr_task
 
 
 def _parse_ps(output: str) -> dict[int, str]:

@@ -41,7 +41,15 @@ def test_corrupted_file_returns_empty(tmp_path):
 
 
 def test_from_dict_normalizes():
-    p = FilterPreset.from_dict({"name": " test ", "level": "e", "regex": "yes"})
+    p = FilterPreset.from_dict(
+        {"name": " test ", "level": "e", "pid": "42", "regex": "yes"}
+    )
     assert p.name == "test"
     assert p.level == "E"
+    assert p.pid == 42
     assert p.regex is True
+
+
+def test_from_dict_ignores_invalid_pid():
+    p = FilterPreset.from_dict({"name": "test", "pid": "not-a-pid"})
+    assert p.pid is None

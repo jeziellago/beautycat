@@ -10,9 +10,10 @@ from typing import Optional
 @dataclass
 class FilterPreset:
     name: str
-    level: str = ""           # one of "", V, D, I, W, E, A
+    level: str = ""           # one of "", V, D, I, W, E, A, F
     tag: str = ""             # substring match
     package: str = ""         # substring match
+    pid: Optional[int] = None
     search: str = ""          # plain text or regex
     regex: bool = False
 
@@ -21,11 +22,18 @@ class FilterPreset:
 
     @classmethod
     def from_dict(cls, data: dict) -> "FilterPreset":
+        try:
+            pid = int(data["pid"]) if data.get("pid") not in (None, "") else None
+        except (TypeError, ValueError):
+            pid = None
+        if pid is not None and pid <= 0:
+            pid = None
         return cls(
             name=str(data.get("name", "")).strip(),
             level=str(data.get("level", "")).strip().upper(),
             tag=str(data.get("tag", "")),
             package=str(data.get("package", "")),
+            pid=pid,
             search=str(data.get("search", "")),
             regex=bool(data.get("regex", False)),
         )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from beautycat.adb import Adb
 from beautycat.buffer import RingBuffer
@@ -10,7 +10,7 @@ from beautycat.parser import LogRecord, LogcatParser
 from beautycat.resolver import PackageResolver
 
 
-BatchListener = Callable[[list[LogRecord]], Awaitable[None]]
+SessionListener = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 class DeviceSession:
@@ -23,14 +23,22 @@ class DeviceSession:
         self.parser = LogcatParser()
         self.resolver = PackageResolver(adb, serial)
         self._task: Optional[asyncio.Task] = None
-        self._listeners: set[BatchListener] = set()
+        self._listeners: set[SessionListener] = set()
         self._lock = asyncio.Lock()
         self._stopped = False
+        self._generation = 0
+        self.status = "connecting"
+        self.status_message = ""
 
-    def add_listener(self, listener: BatchListener) -> None:
+    def add_listener(self, listener: SessionListener) -> None:
         self._listeners.add(listener)
 
-    def remove_listener(self, listener: BatchListener) -> None:
+    def add_listener_with_snapshot(self, listener: SessionListener) -> list[LogRecord]:
+        snapshot = self.snapshot()
+        self._listeners.add(listener)
+        return snapshot
+
+    def remove_listener(self, listener: SessionListener) -> None:
         self._listeners.discard(listener)
 
     def snapshot(self) -> list[LogRecord]:
@@ -39,8 +47,10 @@ class DeviceSession:
     async def clear(self) -> None:
         """Clear both the device buffer and the local ring buffer."""
         await self.adb.clear_logcat(self.serial)
+        self._generation += 1
         self.buffer.clear()
         self.parser = LogcatParser()
+        await self._broadcast_event({"type": "reset"})
 
     async def start(self) -> None:
         async with self._lock:
@@ -60,17 +70,30 @@ class DeviceSession:
                 self._task = None
             await self.resolver.stop()
 
-    async def _broadcast(self, records: list[LogRecord]) -> None:
-        if not records or not self._listeners:
+    async def _broadcast_event(self, event: dict[str, Any]) -> None:
+        if not self._listeners:
             return
-        # Snapshot listeners to allow concurrent add/remove
         listeners = list(self._listeners)
         for listener in listeners:
             try:
-                await listener(records)
+                await listener(event)
             except Exception:
-                # Drop misbehaving listener; caller can re-add on reconnect
                 self._listeners.discard(listener)
+
+    async def _broadcast(self, records: list[LogRecord]) -> None:
+        if records:
+            await self._broadcast_event(
+                {"type": "append", "records": [record.to_dict() for record in records]}
+            )
+
+    async def _set_status(self, status: str, message: str = "") -> None:
+        if self.status == status and self.status_message == message:
+            return
+        self.status = status
+        self.status_message = message
+        await self._broadcast_event(
+            {"type": "status", "status": status, "message": message}
+        )
 
     def _annotate(self, record: LogRecord) -> None:
         if record.package is None:
@@ -81,39 +104,59 @@ class DeviceSession:
     async def _run(self) -> None:
         BATCH_MS = 50
         MAX_BATCH = 200
-        pending: list[LogRecord] = []
-        last_flush = asyncio.get_event_loop().time()
+        backoff = 1.0
+        loop = asyncio.get_running_loop()
 
-        async def flush() -> None:
-            nonlocal pending, last_flush
-            if not pending:
-                last_flush = asyncio.get_event_loop().time()
-                return
-            batch = pending
-            pending = []
-            last_flush = asyncio.get_event_loop().time()
-            await self._broadcast(batch)
+        while not self._stopped:
+            generation = self._generation
+            pending: list[LogRecord] = []
+            last_flush = loop.time()
 
-        try:
-            async for raw in self.adb.stream_logcat(self.serial):
-                for record in self.parser.feed(raw):
+            async def flush() -> None:
+                nonlocal pending, last_flush, generation
+                if not pending:
+                    last_flush = loop.time()
+                    return
+                if generation != self._generation:
+                    pending = []
+                    generation = self._generation
+                    last_flush = loop.time()
+                    return
+                batch = pending
+                pending = []
+                last_flush = loop.time()
+                await self._broadcast(batch)
+
+            message = "ADB log stream ended."
+            try:
+                await self._set_status("streaming")
+                async for raw in self.adb.stream_logcat(self.serial):
+                    if generation != self._generation:
+                        pending = []
+                        generation = self._generation
+                    for record in self.parser.feed(raw):
+                        self._annotate(record)
+                        self.buffer.append(record)
+                        pending.append(record)
+                    now = loop.time()
+                    if len(pending) >= MAX_BATCH or (now - last_flush) * 1000 >= BATCH_MS:
+                        await flush()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                message = str(exc) or "ADB log stream failed."
+            finally:
+                for record in self.parser.flush():
                     self._annotate(record)
                     self.buffer.append(record)
                     pending.append(record)
-                now = asyncio.get_event_loop().time()
-                if len(pending) >= MAX_BATCH or (now - last_flush) * 1000 >= BATCH_MS:
-                    await flush()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # Stream ended unexpectedly; flush whatever we have
-            pass
-        finally:
-            for record in self.parser.flush():
-                self._annotate(record)
-                self.buffer.append(record)
-                pending.append(record)
-            await flush()
+                await flush()
+
+            if self._stopped:
+                break
+            await self._set_status("reconnecting", message)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 8.0)
 
 
 class SessionManager:
